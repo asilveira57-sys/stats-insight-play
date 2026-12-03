@@ -4,7 +4,7 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2.45.0";
 import {
   countScheduled, currentSeasonRange, dataBR, isNextMatchQuestion, isRelegationQuestion, maxSaneDate,
   pickPrimaryLeague, primaryById, resolveCupFinal, resolveWorldCup2026Final, seasonRange, teamPhraseForNext,
-  todayISO, upcomingMatches, type Range,
+  todayISO, upcomingMatches, prepLiga, type Range,
 } from "./extras.ts";
 
 const corsHeaders = {
@@ -386,14 +386,14 @@ async function resolveCompetitionOverview(
     return {
       source: standingsSource,
       ai: {
-        answer: `Na **${league.name}**${seasonLabel ? ` ${seasonLabel}` : ""}, quem lidera é o **${leader.out_team_nome}**, com **${leader.out_points} pontos** em ${leader.out_played} jogos.`,
+        answer: `${prepLiga("em", league.name).replace(/^n/, "N")} **${league.name}**${seasonLabel ? ` ${seasonLabel}` : ""}, quem lidera é o **${leader.out_team_nome}**, com **${leader.out_points} pontos** em ${leader.out_played} jogos.`,
         explanation: "Fonte: classificação oficial armazenada no Aleball.",
         has_enough_data: true,
         confidence: 95,
       },
       structured: {
         kind: "standings",
-        summary: `Classificação da ${league.name}${seasonLabel ? ` ${seasonLabel}` : ""}. Líder: ${leader.out_team_nome} (${leader.out_points} pontos).`,
+        summary: `Classificação ${prepLiga("de", league.name)} ${league.name}${seasonLabel ? ` ${seasonLabel}` : ""}. Líder: ${leader.out_team_nome} (${leader.out_points} pontos).`,
         league: { id: league.id, name: league.name, slug: league.slug ?? null },
         year,
         source: standingsSource,
@@ -1672,9 +1672,9 @@ Deno.serve(async (req) => {
           const list = rows.slice(0, 5).map((r, i) => `${i + 1}. ${r.jogador}${r.time ? ` (${r.time})` : ""} — ${r.gols} gols`).join("\n");
           const sourceLabel = src === "artilharia_agregada" ? "artilharia agregada Aleball" : src === "gols_partida" ? "agregação de eventos de gol" : "eventos oficiais da Copa 2026 no Aleball";
           contextStr = `Liga: ${league.name}${scorerYear ? ` (${scorerYear})` : ""}\nTop 10 artilheiros (fonte: ${src}):\n${list}\n\nTotal de jogadores no ranking: ${rows.length}`;
-          const summary = `${top.jogador}${top.time ? ` (${top.time})` : ""} é o maior artilheiro da ${league.name}${scorerYear ? ` em ${scorerYear}` : ""} com ${top.gols} gols.`;
+          const summary = `${top.jogador}${top.time ? ` (${top.time})` : ""} é o maior artilheiro ${prepLiga("de", league.name)} ${league.name}${scorerYear ? ` em ${scorerYear}` : ""} com ${top.gols} gols.`;
           ai_answer = {
-            answer: `O maior artilheiro da **${league.name}**${scorerYear ? ` em ${scorerYear}` : ""} é **${top.jogador}**${top.time ? ` (${top.time})` : ""} com **${top.gols} gols**.\n\nTop 5:\n${list}`,
+            answer: `O maior artilheiro ${prepLiga("de", league.name)} **${league.name}**${scorerYear ? ` em ${scorerYear}` : ""} é **${top.jogador}**${top.time ? ` (${top.time})` : ""} com **${top.gols} gols**.\n\nTop 5:\n${list}`,
             explanation: `Fonte: ${sourceLabel}.`,
             has_enough_data: true,
             confidence: src === "artilharia_agregada" ? 95 : 80,
@@ -1728,10 +1728,10 @@ Deno.serve(async (req) => {
           const label = `${league.name}${range ? ` ${range.label}` : ""}`;
           if (/\b(lanterna|ultimo colocado|ultima colocacao)\b/.test(normalized)) {
             const last = st[st.length - 1];
-            ai_answer = { ...ai_answer, answer: `O lanterna da **${label}** é o **${last.out_team_nome}**, com **${last.out_points} pontos** em ${last.out_played} jogos.` };
+            ai_answer = { ...ai_answer, answer: `O lanterna ${prepLiga("de", label)} **${label}** é o **${last.out_team_nome}**, com **${last.out_points} pontos** em ${last.out_played} jogos.` };
           } else {
             const z = st.slice(-4).map((r: any) => `${r.out_team_nome} (${r.out_points} pts)`).join(", ");
-            ai_answer = { ...ai_answer, answer: `Na **${label}**, os quatro últimos colocados são: **${z}**.` };
+            ai_answer = { ...ai_answer, answer: `${prepLiga("em", label).replace(/^n/, "N")} **${label}**, os quatro últimos colocados são: **${z}**.` };
           }
         }
         if (structured_answer) {
@@ -1787,11 +1787,11 @@ Deno.serve(async (req) => {
             const f = await resolveCupFinal(supabase, prim.ligaId, range);
             if (f && f.played && f.winner) {
               const loser = f.winner === f.home ? f.away : f.home;
-              summary = `O ${f.winner.nome} é o campeão da ${label}: na final, ${f.home?.nome} ${f.match.gols_casa} x ${f.match.gols_fora} ${f.away?.nome}, em ${dataBR(f.match.data)}.`;
-              ai_answer = { answer: `O campeão da **${label}** é o **${f.winner.nome}**. Na final, venceu o ${loser?.nome} por ${Math.max(f.match.gols_casa, f.match.gols_fora)} a ${Math.min(f.match.gols_casa, f.match.gols_fora)}, em ${dataBR(f.match.data)}.`, explanation: "Fonte: resultado da final no banco do Aleball.", has_enough_data: true, confidence: conf };
+              summary = `O ${f.winner.nome} é o campeão ${prepLiga("de", label)} ${label}: na final, ${f.home?.nome} ${f.match.gols_casa} x ${f.match.gols_fora} ${f.away?.nome}, em ${dataBR(f.match.data)}.`;
+              ai_answer = { answer: `O campeão ${prepLiga("de", label)} **${label}** é o **${f.winner.nome}**. Na final, venceu o ${loser?.nome} por ${Math.max(f.match.gols_casa, f.match.gols_fora)} a ${Math.min(f.match.gols_casa, f.match.gols_fora)}, em ${dataBR(f.match.data)}.`, explanation: "Fonte: resultado da final no banco do Aleball.", has_enough_data: true, confidence: conf };
             } else if (f && f.played) {
               conf = 60;
-              summary = `A final da ${label} terminou ${f.home?.nome} ${f.match.gols_casa} x ${f.match.gols_fora} ${f.away?.nome} e foi decidida nos pênaltis.`;
+              summary = `A final ${prepLiga("de", label)} ${label} terminou ${f.home?.nome} ${f.match.gols_casa} x ${f.match.gols_fora} ${f.away?.nome} e foi decidida nos pênaltis.`;
               ai_answer = { answer: `${summary} O Aleball não registra o resultado das cobranças.`, explanation: "Fonte: resultado da final no banco do Aleball.", has_enough_data: true, confidence: conf };
             } else if (f) {
               summary = `A ${label} ainda não terminou. O último jogo marcado é ${f.home?.nome} x ${f.away?.nome}, em ${dataBR(f.match.data)}.`;
@@ -1803,8 +1803,8 @@ Deno.serve(async (req) => {
             const top = rows?.[0];
             if (top) {
               if (remaining === 0) {
-                summary = `O ${top.out_team_nome} é o campeão da ${label}, com ${top.out_points} pontos.`;
-                ai_answer = { answer: `O campeão da **${label}** é o **${top.out_team_nome}**, com **${top.out_points} pontos**.`, explanation: "Fonte: classificação final calculada a partir dos jogos.", has_enough_data: true, confidence: conf };
+                summary = `O ${top.out_team_nome} é o campeão ${prepLiga("de", label)} ${label}, com ${top.out_points} pontos.`;
+                ai_answer = { answer: `O campeão ${prepLiga("de", label)} **${label}** é o **${top.out_team_nome}**, com **${top.out_points} pontos**.`, explanation: "Fonte: classificação final calculada a partir dos jogos.", has_enough_data: true, confidence: conf };
               } else {
                 summary = `A ${label} ainda não terminou (faltam ${remaining} jogos). Líder: ${top.out_team_nome}, com ${top.out_points} pontos.`;
                 ai_answer = { answer: `A **${label}** ainda não terminou: faltam ${remaining} jogos. Quem lidera é o **${top.out_team_nome}**, com **${top.out_points} pontos**.`, explanation: "Fonte: classificação calculada a partir dos jogos.", has_enough_data: true, confidence: 90 };
@@ -1914,7 +1914,7 @@ Deno.serve(async (req) => {
             : `A final da **${label}** será **${r0.home_team} x ${r0.away_team}**, em **${dataBR(first.data)}**${hora}.`;
         } else if (team) {
           const opp = r0.is_home ? r0.away_team : r0.home_team;
-          answer = `O próximo jogo do **${team.name}** é contra o **${opp}**, em **${dataBR(first.data)}**${hora}${r0.liga_nome ? `, pela ${r0.liga_nome}` : ""}.`;
+          answer = `O próximo jogo do **${team.name}** é contra o **${opp}**, em **${dataBR(first.data)}**${hora}${r0.liga_nome ? `, ${prepLiga("de", r0.liga_nome) === "do" ? "pelo" : "pela"} ${r0.liga_nome}` : ""}.`;
         } else {
           answer = `Próximo jogo da **${label}**: **${r0.home_team} x ${r0.away_team}**, em **${dataBR(first.data)}**${hora}.`;
         }

@@ -196,3 +196,15 @@ export function teamPhraseForNext(n: string): string {
     .replace(/\s+/g, " ")
     .trim();
 }
+
+/** Artigo certo para o nome da competição: "o Campeonato Brasileiro", "a Copa do Brasil" */
+export function artigoLiga(name: string | null | undefined): "o" | "a" {
+  const n = (name || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+  return /^(campeonato|brasileirao|torneio|mundial)\b/.test(n) ? "o" : "a";
+}
+/** "da"/"do", "na"/"no" conforme o nome da competição */
+export function prepLiga(prep: "de" | "em", name: string | null | undefined): string {
+  const a = artigoLiga(name);
+  if (prep === "de") return a === "o" ? "do" : "da";
+  return a === "o" ? "no" : "na";
+}
