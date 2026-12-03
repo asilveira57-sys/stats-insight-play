@@ -1,6 +1,11 @@
 // Pesquisa Inteligente Aleball — v2
 // Intenções nomeadas + desambiguação de liga + resolvers factuais (artilheiros, time, jogador)
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.45.0";
+import {
+  countScheduled, currentSeasonRange, dataBR, isNextMatchQuestion, isRelegationQuestion, maxSaneDate,
+  pickPrimaryLeague, primaryById, resolveCupFinal, resolveWorldCup2026Final, seasonRange, teamPhraseForNext,
+  todayISO, upcomingMatches, type Range,
+} from "./extras.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -39,10 +44,15 @@ type Intent =
   | "entity_lookup"
   | "standings"
   | "champion"
+  | "next_match"
   | "open_question";
 
 function detectIntent(q: string): Intent {
   const n = normalize(q);
+  // Próximo jogo / data de jogo ("quando é a final da copa do brasil", "próximo jogo do palmeiras")
+  if (isNextMatchQuestion(n)) return "next_match";
+  // Lanterna / rebaixamento são perguntas de tabela
+  if (isRelegationQuestion(n)) return "standings";
   if (/artilheir|maior goleador|mais gols na|mais gols no|mais gols da|mais gols do|quem fez mais gols|top.?scorer|chuteira de ouro/.test(n))
     return "top_scorer";
   // Campeão / vencedor de competição (ex: "quem ganhou a copa de 2022")
@@ -54,7 +64,7 @@ function detectIntent(q: string): Intent {
   if (/\b(quanto ficou|quanto foi|qual foi o placar|placar|resultado|jogo de hoje|partida de hoje)\b|\s+x\s+|\bvs\b|\bcontra\b/.test(n))
     return "match_lookup";
   // Listas/estatísticas de time: "jogos do Palmeiras", "últimos 5 jogos do Flamengo".
-  if (/\b(ultimos|ultimas|ultimo|ultima|recentes|mais recentes)\b.*\b(jogos|partidas)\b|\b(jogos|partidas)\s+(do|da|de)\b|\bem casa\b|\bcomo mandante\b|\bcomo visitante\b/.test(n))
+  if (/\b(ultimos|ultimas|ultimo|ultima|recentes|mais recentes)\b.*\b(jogos|partidas|jogo|partida)\b|\b(jogos|partidas)\s+(do|da|de)\b|\bem casa\b|\bcomo mandante\b|\bcomo visitante\b/.test(n))
     return "team_stats";
   if (/quantos gols .* (fez|marcou)|estatistica do |estatisticas do |numeros do /.test(n))
     return "player_stats";
@@ -146,6 +156,11 @@ async function resolveLeagueCandidates(
   const aliases = aliasGroupFor(normQuery);
   const out: { id: string; name: string; score: number }[] = [];
 
+  // Competições principais do Aleball têm prioridade sobre ligas de nome parecido
+  // (ex.: "premier league" é a da Inglaterra, não a de outro país).
+  const primary = pickPrimaryLeague(normQuery);
+  if (primary?.ligaId) out.push({ id: primary.ligaId, name: primary.name, score: 999999 });
+
   // Resolvedor universal orientado por aliases do banco. É o caminho principal para
   // consultas naturais como "campeonato brasileiro 2025", "brasileiro", "inglês" etc.
   const { data: resolvedByDb, error: resolveError } = await supabase.rpc("resolve_competition", { p_query: query });
@@ -210,6 +225,7 @@ async function fetchCompetitionMatches(
       .from("partidas")
       .select("id, slug, data, hora, gols_casa, gols_fora, time_casa_id, time_fora_id, liga_id, status, rodada")
       .eq("liga_id", leagueId)
+      .lte("data", maxSaneDate())
       .order("data", { ascending: false })
       .order("hora", { ascending: false });
     if (finishedOnly) q = q.eq("status", "finished").not("gols_casa", "is", null).not("gols_fora", "is", null);
@@ -260,15 +276,19 @@ async function resolveStandingsRows(
   supabase: any,
   leagueId: string,
   year: number | null,
+  range?: Range | null,
 ): Promise<{ rows: any[]; source: string }> {
-  const { data, error } = await supabase.rpc("search_standings_universal", {
-    p_league_id: leagueId,
-    p_year: year,
-  });
-  if (error) {
-    console.error("search_standings_universal", error);
+  // Com janela de temporada definida, a tabela é calculada direto dos jogos daquela temporada.
+  if (!range) {
+    const { data, error } = await supabase.rpc("search_standings_universal", {
+      p_league_id: leagueId,
+      p_year: year,
+    });
+    if (error) {
+      console.error("search_standings_universal", error);
+    }
+    if (data && data.length > 0) return { rows: data, source: "standings" };
   }
-  if (data && data.length > 0) return { rows: data, source: "standings" };
 
   // Fallback universal: calcula a tabela diretamente pelas partidas finalizadas.
   // Isso evita "não encontrado" quando a tabela standings ainda não foi importada,
@@ -283,8 +303,10 @@ async function resolveStandingsRows(
       .eq("liga_id", leagueId)
       .eq("status", "finished")
       .not("gols_casa", "is", null)
-      .not("gols_fora", "is", null);
-    if (year) q = q.gte("data", `${year}-01-01`).lte("data", `${year}-12-31`);
+      .not("gols_fora", "is", null)
+      .lte("data", todayISO());
+    if (range) q = q.gte("data", range.from).lte("data", range.to);
+    else if (year) q = q.gte("data", `${year}-01-01`).lte("data", `${year}-12-31`);
     const { data: batch, error: matchError } = await q.range(from, from + PAGE - 1);
     if (matchError) {
       console.error("resolveStandingsRows partidas", matchError);
@@ -355,21 +377,23 @@ async function resolveCompetitionOverview(
   year: number | null,
   wantsStandings = false,
   wantsFinishedMatches = false,
+  range: Range | null = null,
 ): Promise<{ structured: any | null; ai: any; source: string }> {
-  const { rows: standings, source: standingsSource } = await resolveStandingsRows(supabase, league.id, year);
+  const { rows: standings, source: standingsSource } = await resolveStandingsRows(supabase, league.id, year, range);
+  const seasonLabel = range?.label ?? (year ? String(year) : null);
   if (wantsStandings && standings.length > 0) {
     const leader = standings[0];
     return {
       source: standingsSource,
       ai: {
-        answer: `A tabela da **${league.name}**${year ? ` em **${year}**` : ""} tem **${leader.out_team_nome}** na liderança com **${leader.out_points} pontos**.`,
+        answer: `Na **${league.name}**${seasonLabel ? ` ${seasonLabel}` : ""}, quem lidera é o **${leader.out_team_nome}**, com **${leader.out_points} pontos** em ${leader.out_played} jogos.`,
         explanation: "Fonte: classificação oficial armazenada no Aleball.",
         has_enough_data: true,
         confidence: 95,
       },
       structured: {
         kind: "standings",
-        summary: `Classificação da ${league.name}${year ? ` ${year}` : ""}. Líder: ${leader.out_team_nome} (${leader.out_points} pontos).`,
+        summary: `Classificação da ${league.name}${seasonLabel ? ` ${seasonLabel}` : ""}. Líder: ${leader.out_team_nome} (${leader.out_points} pontos).`,
         league: { id: league.id, name: league.name, slug: league.slug ?? null },
         year,
         source: standingsSource,
@@ -608,6 +632,7 @@ async function fetchSide(supabase: any, side: "home" | "away", teamId: string, y
       .eq("status", "finished")
       .not("gols_casa", "is", null)
       .not("gols_fora", "is", null)
+      .lte("data", todayISO())
       .eq(col, teamId);
     if (year) q = q.gte("data", `${year}-01-01`).lte("data", `${year}-12-31`);
     const { data, error } = await q.order("data", { ascending: false }).range(from, from + PAGE - 1);
@@ -1175,6 +1200,7 @@ async function resolveLastMatch(
     .select("id, slug, data, hora, gols_casa, gols_fora, time_casa_id, time_fora_id, liga_id, status")
     .eq("status", "finished")
     .not("gols_casa", "is", null)
+    .lte("data", todayISO())
     .or(`time_casa_id.eq.${teamId},time_fora_id.eq.${teamId}`)
     .order("data", { ascending: false });
   if (year) q = q.gte("data", `${year}-01-01`).lte("data", `${year}-12-31`);
@@ -1570,7 +1596,7 @@ Deno.serve(async (req) => {
 
     const supabase = createClient(SUPABASE_URL, SERVICE_ROLE);
     const normalized = normalize(query);
-    const intent = detectIntent(query);
+    let intent = detectIntent(query);
     const year = extractYear(query);
     let responseYear: number | null = year;
     const scope = extractScope(query);
@@ -1580,6 +1606,19 @@ Deno.serve(async (req) => {
     const { data: globResults } = await supabase.rpc("search_global", { p_query: query, p_limit: 30 });
     const results = globResults || [];
     const entities = results.slice(0, 8).map((r: any) => ({ type: r.entity_type, id: r.entity_id, name: r.name }));
+
+    // Roteamento extra: nome de time sozinho ("gremio") vira ficha do time;
+    // "quantos gols o palmeiras fez" é gol de TIME, não de jogador.
+    let forcedTeam: any = null;
+    if (intent === "entity_lookup" && !pickPrimaryLeague(normalized)) {
+      const t = await resolveTeamByPhrase(supabase, query);
+      if (t && t.score >= 1500) { intent = "team_stats"; forcedTeam = t; }
+    }
+    if (intent === "player_stats" && /\bgols?\b/.test(normalized)) {
+      const m = normalized.match(/gols?\s+(?:o|a|os|as)?\s*(.+?)\s+(?:fez|fizeram|marcou|marcaram|sofreu|sofreram|tomou|tomaram|tem|teve)\b/);
+      const t = m?.[1] ? await resolveTeamByPhrase(supabase, m[1]) : null;
+      if (t && t.score >= 1500) { intent = "team_stats"; forcedTeam = t; }
+    }
 
     let ai_answer: any = null;
     let contextStr = "";
@@ -1676,19 +1715,34 @@ Deno.serve(async (req) => {
         const league = forcedLeague ?? { id: picked.id, name: picked.name, slug: (await supabase.from("ligas").select("slug").eq("id", picked.id).maybeSingle()).data?.slug ?? null };
         resolved_league = league;
         league_disambiguation = candidates.slice(0, 5).map((c) => ({ id: c.id, name: c.name }));
-          const overview = await resolveCompetitionOverview(supabase, league, year, true, isLastMatchesQuestion(normalized));
+        // Sem ano na pergunta: temporada atual (a mais recente com jogo disputado), nunca a soma de todos os anos.
+        const prim = primaryById(league.id);
+        const range = year ? (prim ? seasonRange(prim, year) : null) : await currentSeasonRange(supabase, prim, league.id);
+        if (range) responseYear = Number(range.from.slice(0, 4));
+        const overview = await resolveCompetitionOverview(supabase, league, year, true, isLastMatchesQuestion(normalized), range);
         source = overview.source;
         ai_answer = overview.ai;
         structured_answer = overview.structured;
+        const st: any[] = structured_answer?.standings ?? [];
+        if (isRelegationQuestion(normalized) && st.length >= 4) {
+          const label = `${league.name}${range ? ` ${range.label}` : ""}`;
+          if (/\b(lanterna|ultimo colocado|ultima colocacao)\b/.test(normalized)) {
+            const last = st[st.length - 1];
+            ai_answer = { ...ai_answer, answer: `O lanterna da **${label}** é o **${last.out_team_nome}**, com **${last.out_points} pontos** em ${last.out_played} jogos.` };
+          } else {
+            const z = st.slice(-4).map((r: any) => `${r.out_team_nome} (${r.out_points} pts)`).join(", ");
+            ai_answer = { ...ai_answer, answer: `Na **${label}**, os quatro últimos colocados são: **${z}**.` };
+          }
+        }
         if (structured_answer) {
-          post_slug = buildSlug("classificacao", [league.name, year]);
+          post_slug = buildSlug("classificacao", [league.name, range?.label ?? year]);
           await persistSearchPost(supabase, {
             slug: post_slug,
             question: query,
             normalized,
             intent: "standings",
             summary: structured_answer.summary,
-            meta_title: `Tabela da ${league.name}${year ? ` ${year}` : ""} — Aleball`,
+            meta_title: `Tabela da ${league.name}${range ? ` ${range.label}` : year ? ` ${year}` : ""} — Aleball`,
             meta_description: truncate(structured_answer.summary, 160),
             answer_payload: structured_answer,
             entities,
@@ -1708,8 +1762,81 @@ Deno.serve(async (req) => {
         league_disambiguation = candidates.slice(0, 5).map((c) => ({ id: c.id, name: c.name }));
       }
       const compLabel = league?.name ?? (aliasGroupFor(normalized)?.[0] ?? null);
-      const champ = await resolveChampionOrLeader(supabase, league ? { id: league.id, name: league.name } : null, compLabel, year);
-      if (!champ) {
+      const prim = (league ? primaryById(league.id) : null) ?? pickPrimaryLeague(normalized);
+      let primaryHandled = false;
+      if (prim?.key === "copa_do_mundo" && (!year || year === 2026)) {
+        const wc = await resolveWorldCup2026Final(supabase);
+        if (wc) {
+          primaryHandled = true;
+          responseYear = 2026;
+          const summary = wc.played && wc.winner
+            ? `${wc.winner} é a campeã da Copa do Mundo 2026: na final, ${wc.home} ${wc.score} ${wc.away}, em ${dataBR(wc.date)}.`
+            : `A final da Copa do Mundo 2026 é ${wc.home} x ${wc.away}, em ${dataBR(wc.date)}.`;
+          ai_answer = { answer: summary.replace(wc.winner ?? "\u0000", `**${wc.winner}**`), explanation: "Fonte: jogos da Copa do Mundo 2026 no Aleball.", has_enough_data: true, confidence: 96 };
+          structured_answer = { kind: "external", summary, note: "Dado oficial — final da Copa do Mundo 2026." };
+        }
+      } else if (prim?.ligaId) {
+        const range = year ? seasonRange(prim, year) : await currentSeasonRange(supabase, prim, prim.ligaId);
+        if (range) {
+          primaryHandled = true;
+          responseYear = Number(range.from.slice(0, 4));
+          const label = `${prim.name} ${range.label}`;
+          let summary = "";
+          let conf = 95;
+          if (prim.cup) {
+            const f = await resolveCupFinal(supabase, prim.ligaId, range);
+            if (f && f.played && f.winner) {
+              const loser = f.winner === f.home ? f.away : f.home;
+              summary = `O ${f.winner.nome} é o campeão da ${label}: na final, ${f.home?.nome} ${f.match.gols_casa} x ${f.match.gols_fora} ${f.away?.nome}, em ${dataBR(f.match.data)}.`;
+              ai_answer = { answer: `O campeão da **${label}** é o **${f.winner.nome}**. Na final, venceu o ${loser?.nome} por ${Math.max(f.match.gols_casa, f.match.gols_fora)} a ${Math.min(f.match.gols_casa, f.match.gols_fora)}, em ${dataBR(f.match.data)}.`, explanation: "Fonte: resultado da final no banco do Aleball.", has_enough_data: true, confidence: conf };
+            } else if (f && f.played) {
+              conf = 60;
+              summary = `A final da ${label} terminou ${f.home?.nome} ${f.match.gols_casa} x ${f.match.gols_fora} ${f.away?.nome} e foi decidida nos pênaltis.`;
+              ai_answer = { answer: `${summary} O Aleball não registra o resultado das cobranças.`, explanation: "Fonte: resultado da final no banco do Aleball.", has_enough_data: true, confidence: conf };
+            } else if (f) {
+              summary = `A ${label} ainda não terminou. O último jogo marcado é ${f.home?.nome} x ${f.away?.nome}, em ${dataBR(f.match.data)}.`;
+              ai_answer = { answer: `A **${label}** ainda não terminou. O último jogo marcado é **${f.home?.nome} x ${f.away?.nome}**, em ${dataBR(f.match.data)}.`, explanation: "Fonte: calendário no banco do Aleball.", has_enough_data: true, confidence: 90 };
+            }
+          } else {
+            const { rows } = await resolveStandingsRows(supabase, prim.ligaId, null, range);
+            const remaining = await countScheduled(supabase, prim.ligaId, range);
+            const top = rows?.[0];
+            if (top) {
+              if (remaining === 0) {
+                summary = `O ${top.out_team_nome} é o campeão da ${label}, com ${top.out_points} pontos.`;
+                ai_answer = { answer: `O campeão da **${label}** é o **${top.out_team_nome}**, com **${top.out_points} pontos**.`, explanation: "Fonte: classificação final calculada a partir dos jogos.", has_enough_data: true, confidence: conf };
+              } else {
+                summary = `A ${label} ainda não terminou (faltam ${remaining} jogos). Líder: ${top.out_team_nome}, com ${top.out_points} pontos.`;
+                ai_answer = { answer: `A **${label}** ainda não terminou: faltam ${remaining} jogos. Quem lidera é o **${top.out_team_nome}**, com **${top.out_points} pontos**.`, explanation: "Fonte: classificação calculada a partir dos jogos.", has_enough_data: true, confidence: 90 };
+              }
+            }
+          }
+          if (summary) {
+            structured_answer = { kind: "external", summary, note: "Dado calculado a partir dos jogos registrados no Aleball." };
+          } else {
+            primaryHandled = false;
+          }
+        }
+      }
+      if (primaryHandled && structured_answer) {
+        post_slug = buildSlug("campeao", [prim?.name, responseYear]);
+        await persistSearchPost(supabase, {
+          slug: post_slug,
+          question: query,
+          normalized,
+          intent: "champion",
+          summary: structured_answer.summary,
+          meta_title: `Campeão da ${prim?.name}${responseYear ? ` ${responseYear}` : ""} — Aleball`,
+          meta_description: truncate(structured_answer.summary, 160),
+          answer_payload: structured_answer,
+          entities,
+          confidence: ai_answer.confidence,
+        });
+      }
+      const champ = primaryHandled ? null : await resolveChampionOrLeader(supabase, league ? { id: league.id, name: league.name } : null, compLabel, year);
+      if (primaryHandled) {
+        // já respondido acima
+      } else if (!champ) {
         ai_answer = notFoundAnswer(
           compLabel
             ? `Sem registro de campeão da ${compLabel}${year ? ` em ${year}` : ""} no banco do Aleball.`
@@ -1749,6 +1876,62 @@ Deno.serve(async (req) => {
       }
     }
 
+
+    // ---------- PRÓXIMO JOGO / "QUANDO É" ----------
+    else if (intent === "next_match") {
+      const prim = pickPrimaryLeague(normalized);
+      const wantsFinal = /\bfinal\b/.test(normalized);
+      const phrase = teamPhraseForNext(prim ? normalized.replace(prim.re, " ") : normalized).replace(/\bfinal\b/g, " ").replace(/\s+/g, " ").trim();
+      const team = phrase.length >= 3 ? await resolveTeamByPhrase(supabase, phrase) : null;
+      let rowsRaw: any[] = [];
+      let label = "";
+      if (team && team.score >= 1500) {
+        resolved_team = { id: team.entity_id, name: team.name, slug: team.extra?.slug ?? null };
+        rowsRaw = await upcomingMatches(supabase, { teamId: team.entity_id, limit: 5 });
+        if (prim?.ligaId) rowsRaw = rowsRaw.filter((m: any) => m.liga_id === prim.ligaId);
+        label = team.name;
+      } else if (prim?.ligaId) {
+        resolved_league = { id: prim.ligaId, name: prim.name, slug: null };
+        if (wantsFinal) {
+          const range = year ? seasonRange(prim, year) : seasonRange(prim, prim.european ? (new Date().getUTCMonth() >= 6 ? new Date().getUTCFullYear() : new Date().getUTCFullYear() - 1) : new Date().getUTCFullYear());
+          rowsRaw = await upcomingMatches(supabase, { ligaId: prim.ligaId, lastOfSeason: range });
+          label = `${prim.name} ${range.label}`;
+        } else {
+          rowsRaw = await upcomingMatches(supabase, { ligaId: prim.ligaId, limit: 10 });
+          label = prim.name;
+        }
+      }
+      if (rowsRaw.length > 0) {
+        const rows = await buildMatchRows(supabase, rowsRaw, team?.entity_id ?? null);
+        const first = rowsRaw[0];
+        const r0 = rows[0];
+        const hora = first.hora ? ` às ${String(first.hora).slice(0, 5)} (horário de Brasília)` : "";
+        const played = first.status === "finished" && first.gols_casa != null;
+        let answer: string;
+        if (wantsFinal && !team) {
+          answer = played
+            ? `A final da **${label}** já foi disputada: **${r0.home_team} ${first.gols_casa} x ${first.gols_fora} ${r0.away_team}**, em ${dataBR(first.data)}.`
+            : `A final da **${label}** será **${r0.home_team} x ${r0.away_team}**, em **${dataBR(first.data)}**${hora}.`;
+        } else if (team) {
+          const opp = r0.is_home ? r0.away_team : r0.home_team;
+          answer = `O próximo jogo do **${team.name}** é contra o **${opp}**, em **${dataBR(first.data)}**${hora}${r0.liga_nome ? `, pela ${r0.liga_nome}` : ""}.`;
+        } else {
+          answer = `Próximo jogo da **${label}**: **${r0.home_team} x ${r0.away_team}**, em **${dataBR(first.data)}**${hora}.`;
+        }
+        ai_answer = { answer, explanation: "Fonte: calendário de jogos no banco do Aleball.", has_enough_data: true, confidence: 92 };
+        structured_answer = {
+          kind: "competition_matches",
+          summary: answer.replace(/\*\*/g, ""),
+          league: { id: resolved_league?.id ?? `time-${team?.entity_id}`, name: team ? `Próximos jogos do ${team.name}` : label, slug: null },
+          year: null,
+          source: "partidas",
+          matches: rows,
+          total_matches: rows.length,
+        };
+      } else if (team || prim) {
+        ai_answer = notFoundAnswer(`Não há jogos marcados${team ? ` do ${team.name}` : prim ? ` da ${prim.name}` : ""} no calendário do Aleball.`);
+      }
+    }
 
     // ---------- MATCH LOOKUP / RESULTADO DE JOGO ----------
     else if (intent === "match_lookup") {
@@ -1881,7 +2064,7 @@ Deno.serve(async (req) => {
           }
         }
       }
-      const topTeam = structured_answer ? null : await resolveTeamCandidate(supabase, query, normalized, results);
+      const topTeam = structured_answer ? null : (forcedTeam ?? await resolveTeamCandidate(supabase, query, normalized, results));
       if (topTeam) {
         // enrich team with slug
         let teamSlug: string | null = topTeam.extra?.slug ?? null;
@@ -1922,7 +2105,10 @@ Deno.serve(async (req) => {
         }
         const competitions = [...compCounts.values()].sort((a, b) => b.total - a.total);
 
-        const displayLimit = requestedLimit ?? (isLastMatchesQuestion(normalized) ? 5 : 80);
+        const asksSingleLast = !requestedLimit && /\bultim[oa] (jogo|partida)\b/.test(normalized);
+        const asksGoals = /\bgols?\b/.test(normalized);
+        const bareTeam = !!forcedTeam && !asksGoals;
+        const displayLimit = requestedLimit ?? (asksSingleLast ? 1 : bareTeam ? 10 : isLastMatchesQuestion(normalized) ? 5 : 80);
         const matchList = matches.slice(0, displayLimit).map((m: any) => {
           const isHome = m.time_casa_id === topTeam.entity_id;
           const oppId = isHome ? m.time_fora_id : m.time_casa_id;
@@ -1961,7 +2147,15 @@ Deno.serve(async (req) => {
         const listPrefix = isLastMatchesQuestion(normalized) || requestedLimit ? `Últimos ${matchList.length} jogos` : "Jogos";
         const summary = `${listPrefix} do ${topTeam.name}${year ? ` em ${year}` : ""}${scopeStr}: ${agg.total} partidas encontradas — ${agg.w} vitórias, ${agg.d} empates e ${agg.l} derrotas (${agg.gf} gols pró × ${agg.ga} contra).`;
 
-        if (isCountQuestion || wantsMatchList || agg.total > 0) {
+        const lastRow = matchList[0];
+        const lastTxt = lastRow ? `${lastRow.home_team} ${lastRow.gols_casa} x ${lastRow.gols_fora} ${lastRow.away_team}, em ${dataBR(lastRow.data)}${lastRow.liga_nome ? ` (${lastRow.liga_nome})` : ""}` : "";
+        if (agg.total > 0 && asksSingleLast && lastRow) {
+          ai_answer = { answer: `O último jogo do **${topTeam.name}** foi **${lastTxt}**.`, explanation: "Fonte: partidas do Aleball.", has_enough_data: true, confidence: 95 };
+        } else if (agg.total > 0 && asksGoals) {
+          ai_answer = { answer: `O **${topTeam.name}** marcou **${agg.gf} gols** e sofreu **${agg.ga}** em ${agg.total} jogos${year ? ` em ${year}` : ""}${scopeStr}.`, explanation: `Campanha: ${agg.w}V, ${agg.d}E, ${agg.l}D.`, has_enough_data: true, confidence: 95 };
+        } else if (agg.total > 0 && bareTeam) {
+          ai_answer = { answer: `**${topTeam.name}**: ${agg.total} jogos no acervo do Aleball (${agg.w} vitórias, ${agg.d} empates e ${agg.l} derrotas). Último jogo: ${lastTxt}.`, explanation: "Fonte: partidas do Aleball.", has_enough_data: true, confidence: 93 };
+        } else if (isCountQuestion || wantsMatchList || agg.total > 0) {
           ai_answer = {
             answer: wantsMatchList && matchList.length > 0
               ? `${listPrefix} do **${topTeam.name}**${year ? ` em **${year}**` : ""}${scopeStr}: encontrei **${agg.total} partidas** no banco.`
