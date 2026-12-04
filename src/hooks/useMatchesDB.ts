@@ -213,8 +213,12 @@ export function useMatchesFromDB(options?: {
       
       return (allRecords as unknown as Partida[]).map(transformMatch);
     },
-    staleTime: 1000 * 30,
-    refetchInterval: 1000 * 30,
+    // Resultados e agenda só mudam quando a sincronização roda; não há por que
+    // reconsultar o banco a cada 30 s para cada visitante com a página aberta.
+    staleTime: 1000 * 60 * 5,
+    // Só atualiza sozinho enquanto houver jogo ao vivo na lista.
+    refetchInterval: (query) =>
+      query.state.data?.some((m) => m.status === 'live') ? 1000 * 60 : false,
   });
 }
 
@@ -277,8 +281,9 @@ export function useLiveMatchesFromDB() {
       
       return (data as unknown as Partida[]).map(transformMatch);
     },
-    staleTime: 1000 * 10, // 10 seconds for live data
-    refetchInterval: 1000 * 30, // Refetch every 30 seconds
+    staleTime: 1000 * 30,
+    // Com jogo ao vivo, atualiza a cada minuto; sem jogo, confere a cada 10 min.
+    refetchInterval: (query) => ((query.state.data?.length ?? 0) > 0 ? 1000 * 60 : 1000 * 60 * 10),
   });
 }
 

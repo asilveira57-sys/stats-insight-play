@@ -123,7 +123,8 @@ export function useLiveMatches() {
       if (error) throw error;
       return data || [];
     },
-    refetchInterval: 60_000,
+    // Com jogo ao vivo, atualiza a cada minuto; sem jogo, confere a cada 10 min.
+    refetchInterval: (query) => ((query.state.data?.length ?? 0) > 0 ? 60_000 : 600_000),
     staleTime: 30_000,
     retry: 1,
   });

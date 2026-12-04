@@ -116,7 +116,17 @@ import IntlHome from "./pages/intl/IntlHome";
 import IntlLeague from "./pages/intl/IntlLeague";
 import IntlMatchPage from "./pages/intl/IntlMatchPage";
 
-const queryClient = new QueryClient();
+// Dados de partidas mudam no máximo a cada sincronização (de 2 em 2 horas).
+// Sem isso, cada troca de página ou volta à aba refazia todas as consultas e
+// mantinha o banco acordado o dia inteiro.
+const queryClient = new QueryClient({
+  defaultOptions: {
+    queries: {
+      staleTime: 2 * 60 * 1000,
+      refetchOnWindowFocus: false,
+    },
+  },
+});
 
 const App = () => (
   <QueryClientProvider client={queryClient}>
